@@ -17,6 +17,45 @@ const HISTORY_FILE = 'system-monitor-history.json';
 const MAX_HISTORY_POINTS = 288; // 24h at 5min intervals
 
 let lastCpuInfo = null;
+let lastCgroupCpu = null;
+
+function readCgroupLimitBytes() {
+    try {
+        const raw = fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim();
+        if (!raw || raw === 'max') return null;
+        const limit = Number(raw);
+        if (!Number.isFinite(limit) || limit <= 0 || limit >= os.totalmem()) return null;
+        return limit;
+    } catch {
+        return null;
+    }
+}
+
+function readCgroupCpuQuotaCores() {
+    try {
+        const raw = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim();
+        const [quotaStr, periodStr] = raw.split(/\s+/);
+        if (quotaStr && quotaStr !== 'max') {
+            const quota = Number(quotaStr);
+            const period = Number(periodStr) || 100000;
+            if (Number.isFinite(quota) && quota > 0 && Number.isFinite(period) && period > 0) {
+                return quota / period;
+            }
+        }
+    } catch { /* ignore */ }
+    return os.cpus().length || 1;
+}
+
+function sampleCgroupCpu() {
+    try {
+        const stat = fs.readFileSync('/sys/fs/cgroup/cpu.stat', 'utf8');
+        const match = stat.match(/^usage_usec\s+(\d+)/m);
+        if (!match) return null;
+        return { usageUsec: Number(match[1]), timeMs: Date.now() };
+    } catch {
+        return null;
+    }
+}
 
 /**
  * Sample raw CPU idle/total tick counts.
@@ -34,11 +73,24 @@ function sampleCpu() {
 
 /**
  * CPU usage percentage based on the delta since the last sample.
- * Returns null when no baseline exists yet (so callers can omit the first point
- * instead of recording a misleading 0%).
+ * Uses cgroup v2 container CPU usage/quota when available.
  * @returns {number|null}
  */
 function getCpuUsage() {
+    const cg = sampleCgroupCpu();
+    if (cg) {
+        if (!lastCgroupCpu) {
+            lastCgroupCpu = cg;
+            return null;
+        }
+        const usageDiff = cg.usageUsec - lastCgroupCpu.usageUsec;
+        const elapsedMs = cg.timeMs - lastCgroupCpu.timeMs;
+        lastCgroupCpu = cg;
+        if (elapsedMs <= 0) return 0;
+        const quotaCores = readCgroupCpuQuotaCores();
+        const pct = Math.round((usageDiff / (elapsedMs * 1000 * quotaCores)) * 100);
+        return Math.min(100, Math.max(0, pct));
+    }
     const { idle, total } = sampleCpu();
     if (!lastCpuInfo) {
         lastCpuInfo = { idle, total };
@@ -55,10 +107,31 @@ function getCpuUsage() {
  * meaningful (non-zero-by-default) reading.
  */
 function primeCpuBaseline() {
+    if (!lastCgroupCpu) lastCgroupCpu = sampleCgroupCpu();
     if (!lastCpuInfo) lastCpuInfo = sampleCpu();
 }
 
 function getMemoryUsage() {
+    const cgroupLimit = readCgroupLimitBytes();
+    if (cgroupLimit) {
+        try {
+            const current = Number(fs.readFileSync('/sys/fs/cgroup/memory.current', 'utf8').trim());
+            let inactiveFile = 0;
+            try {
+                const stat = fs.readFileSync('/sys/fs/cgroup/memory.stat', 'utf8');
+                const m = stat.match(/^inactive_file\s+(\d+)/m);
+                if (m) inactiveFile = Number(m[1]);
+            } catch { /* ignore */ }
+            const used = Math.max(0, current - inactiveFile);
+            const free = Math.max(0, cgroupLimit - used);
+            return {
+                total: Math.round(cgroupLimit / 1024 / 1024),
+                used: Math.round(used / 1024 / 1024),
+                free: Math.round(free / 1024 / 1024),
+                percent: Math.min(100, Math.round((used / cgroupLimit) * 100)),
+            };
+        } catch { /* fallback to host */ }
+    }
     const total = os.totalmem();
     const free = os.freemem();
     const used = total - free;
@@ -91,12 +164,13 @@ function getDiskUsage() {
 
 export function getSystemLoad() {
     const cpu = getCpuUsage();
+    const inContainer = readCgroupLimitBytes() !== null;
     return {
         timestamp: Date.now(),
         cpu: cpu === null ? 0 : cpu,
         memory: getMemoryUsage(),
         disk: getDiskUsage(),
-        uptime: Math.round(os.uptime()),
+        uptime: Math.round(inContainer ? process.uptime() : os.uptime()),
         loadAvg: os.loadavg(),
         platform: os.platform(),
         hostname: os.hostname(),
