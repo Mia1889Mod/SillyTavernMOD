@@ -69,6 +69,8 @@ export async function setupPublicRoutes(app) {
 
     // Welcome page (+ expiry enforcement for logged-in users)
     app.get('/', (req, res, next) => {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        res.set('Vary', 'Cookie');
         if (req.session?.handle) {
             // If invitation code system is enabled, kick expired users back to login
             if (getStcConfig('enableInvitationCodes', false) && isUserExpired(req.session.handle)) {
